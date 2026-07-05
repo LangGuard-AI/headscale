@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol/policy/matcher"
@@ -594,6 +596,42 @@ func (pm *PolicyManager) Filter() ([]tailcfg.FilterRule, []matcher.Match) {
 	return pm.filter, pm.matchers
 }
 
+// nodeRoutes caches a node's subnet routes and exit-node status. The
+// O(n^2) peer scans would otherwise recompute these for every pair.
+type nodeRoutes struct {
+	subnet []netip.Prefix
+	isExit bool
+}
+
+// buildRouteInfo precomputes [nodeRoutes] for every node once so the
+// pair scans in [PolicyManager.BuildPeerMap] and
+// [PolicyManager.IncrementalPeerMap] can look them up instead of
+// recomputing per pair.
+func buildRouteInfo(nodes views.Slice[types.NodeView]) map[types.NodeID]nodeRoutes {
+	routeInfo := make(map[types.NodeID]nodeRoutes, nodes.Len())
+	for _, n := range nodes.All() {
+		routeInfo[n.ID()] = nodeRoutes{subnet: n.SubnetRoutes(), isExit: n.IsExitNode()}
+	}
+
+	return routeInfo
+}
+
+// peerMapParallelThreshold is the node count above which
+// [PolicyManager.buildPeerMapGlobalLocked] fans the O(n^2) pair scan
+// across GOMAXPROCS workers. Below it the serial scan is cheaper than the
+// goroutine coordination overhead.
+const peerMapParallelThreshold = 512
+
+// canBePeersGlobal reports whether a and b are peers under the global
+// filter. Peering is symmetric: access in either direction makes both
+// nodes peers. This is the single definition of the global-filter pair
+// relationship, shared by the full and incremental builders so they can
+// never diverge.
+func (pm *PolicyManager) canBePeersGlobal(a, b types.NodeView, ra, rb nodeRoutes) bool {
+	return a.CanAccessWithRoutes(pm.matchers, b, ra.subnet, rb.subnet, rb.isExit) ||
+		b.CanAccessWithRoutes(pm.matchers, a, rb.subnet, ra.subnet, ra.isExit)
+}
+
 // BuildPeerMap constructs peer relationship maps for the given nodes.
 // For global filters, it uses the global filter matchers for all nodes.
 // For autogroup:self policies (empty global filter), it builds per-node
@@ -602,7 +640,9 @@ func (pm *PolicyManager) Filter() ([]tailcfg.FilterRule, []matcher.Match) {
 // Compared to [policy.ReduceNodes], which builds the list per node, we end
 // up with doing the full work for every node O(n^2), while this will reduce
 // the list as we see relationships while building the map, making it
-// O(n^2/2) in the end, but with less work per node.
+// O(n^2/2) in the end, but with less work per node. For large tailnets the
+// global path additionally shards the scan across CPUs
+// (see [PolicyManager.buildPeerMapGlobalLocked]).
 func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[types.NodeID][]types.NodeView {
 	if pm == nil {
 		return nil
@@ -611,36 +651,45 @@ func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[typ
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 
-	// Precompute each node's subnet routes and exit-node status once; the
-	// O(n^2) pair scans below would otherwise recompute them for every pair.
-	type nodeRoutes struct {
-		subnet []netip.Prefix
-		isExit bool
-	}
-
-	routeInfo := make(map[types.NodeID]nodeRoutes, nodes.Len())
-	for _, n := range nodes.All() {
-		routeInfo[n.ID()] = nodeRoutes{subnet: n.SubnetRoutes(), isExit: n.IsExitNode()}
-	}
+	routeInfo := buildRouteInfo(nodes)
 
 	// If we have a global filter, use it for all nodes (normal case).
 	// Via grants require the per-node path because the global filter
 	// skips via grants (compileFilterRules: if len(grant.Via) > 0 { continue }).
 	if !pm.needsPerNodeFilter {
-		ret := make(map[types.NodeID][]types.NodeView, nodes.Len())
+		return pm.buildPeerMapGlobalLocked(nodes, routeInfo)
+	}
 
-		// Build the map of all peers according to the matchers.
-		for i := range nodes.Len() {
-			for j := i + 1; j < nodes.Len(); j++ {
-				if nodes.At(i).ID() == nodes.At(j).ID() {
-					continue
-				}
+	return pm.buildPeerMapPerNodeLocked(nodes, routeInfo)
+}
 
-				ri, rj := routeInfo[nodes.At(i).ID()], routeInfo[nodes.At(j).ID()]
-				if nodes.At(i).CanAccessWithRoutes(pm.matchers, nodes.At(j), ri.subnet, rj.subnet, rj.isExit) ||
-					nodes.At(j).CanAccessWithRoutes(pm.matchers, nodes.At(i), rj.subnet, ri.subnet, ri.isExit) {
-					ret[nodes.At(i).ID()] = append(ret[nodes.At(i).ID()], nodes.At(j))
-					ret[nodes.At(j).ID()] = append(ret[nodes.At(j).ID()], nodes.At(i))
+// buildPeerMapGlobalLocked builds the peer map for the common global-filter
+// case. Callers must hold pm.mu (read). For node counts below
+// [peerMapParallelThreshold] it runs the serial triangular scan; above it
+// the scan is sharded across GOMAXPROCS workers.
+//
+// The parallel scan hands rows out via an atomic counter so the uneven
+// per-row cost (row i does n-i comparisons) balances across workers. Each
+// worker appends into its own local map; because only the owner of row i
+// inspects pairs (i, j>i), every edge is discovered exactly once, so the
+// final merge is a lock-free concatenation.
+func (pm *PolicyManager) buildPeerMapGlobalLocked(
+	nodes views.Slice[types.NodeView],
+	routeInfo map[types.NodeID]nodeRoutes,
+) map[types.NodeID][]types.NodeView {
+	n := nodes.Len()
+
+	workers := runtime.GOMAXPROCS(0)
+	if n < peerMapParallelThreshold || workers <= 1 {
+		ret := make(map[types.NodeID][]types.NodeView, n)
+		for i := range n {
+			ni := nodes.At(i)
+			ri := routeInfo[ni.ID()]
+			for j := i + 1; j < n; j++ {
+				nj := nodes.At(j)
+				if pm.canBePeersGlobal(ni, nj, ri, routeInfo[nj.ID()]) {
+					ret[ni.ID()] = append(ret[ni.ID()], nj)
+					ret[nj.ID()] = append(ret[nj.ID()], ni)
 				}
 			}
 		}
@@ -648,7 +697,66 @@ func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[typ
 		return ret
 	}
 
-	// For autogroup:self or via grants, build per-node peer relationships
+	if workers > n {
+		workers = n
+	}
+
+	locals := make([]map[types.NodeID][]types.NodeView, workers)
+
+	var (
+		next atomic.Int64
+		wg   sync.WaitGroup
+	)
+
+	for w := range workers {
+		wg.Add(1)
+
+		go func(w int) {
+			defer wg.Done()
+
+			local := make(map[types.NodeID][]types.NodeView)
+
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					break
+				}
+
+				ni := nodes.At(i)
+				ri := routeInfo[ni.ID()]
+
+				for j := i + 1; j < n; j++ {
+					nj := nodes.At(j)
+					if pm.canBePeersGlobal(ni, nj, ri, routeInfo[nj.ID()]) {
+						local[ni.ID()] = append(local[ni.ID()], nj)
+						local[nj.ID()] = append(local[nj.ID()], ni)
+					}
+				}
+			}
+
+			locals[w] = local
+		}(w)
+	}
+
+	wg.Wait()
+
+	ret := make(map[types.NodeID][]types.NodeView, n)
+	for _, local := range locals {
+		for id, peers := range local {
+			ret[id] = append(ret[id], peers...)
+		}
+	}
+
+	return ret
+}
+
+// buildPeerMapPerNodeLocked builds the peer map for autogroup:self / via
+// grant policies, where each node has its own compiled filter. Callers
+// must hold pm.mu (read).
+func (pm *PolicyManager) buildPeerMapPerNodeLocked(
+	nodes views.Slice[types.NodeView],
+	routeInfo map[types.NodeID]nodeRoutes,
+) map[types.NodeID][]types.NodeView {
 	ret := make(map[types.NodeID][]types.NodeView, nodes.Len())
 
 	// Pre-compute per-node matchers using unreduced compiled rules
@@ -694,6 +802,127 @@ func (pm *PolicyManager) BuildPeerMap(nodes views.Slice[types.NodeView]) map[typ
 			if canIAccessJ || canJAccessI || canJReachI || canIReachJ {
 				ret[nodeI.ID()] = append(ret[nodeI.ID()], nodeJ)
 				ret[nodeJ.ID()] = append(ret[nodeJ.ID()], nodeI)
+			}
+		}
+	}
+
+	return ret
+}
+
+// IncrementalPeerMap recomputes the peer relationship map when only a known
+// set of nodes changed since prev was built, reusing prev for the unchanged
+// majority. When the policy itself is unchanged, only pairs involving a
+// changed (or added/removed) node can change, so the work drops from O(n^2)
+// to O(changed × n).
+//
+// Correctness contract: it is only valid to call this when the policy has
+// not changed since prev was computed. Callers MUST fall back to
+// [PolicyManager.BuildPeerMap] on any policy reload (the NodeStore does this
+// via its rebuildPeerMaps op). For per-node-filter policies
+// (autogroup:self / via grants) it recomputes fully, because those
+// relationships are not a pure function of the changed nodes alone.
+//
+// The result is set-equivalent to BuildPeerMap over the same final node
+// set: it reuses the exact same pair predicate ([canBePeersGlobal]) and
+// only touches pairs that could have changed.
+func (pm *PolicyManager) IncrementalPeerMap(
+	nodes views.Slice[types.NodeView],
+	prev map[types.NodeID][]types.NodeView,
+	changed []types.NodeID,
+) map[types.NodeID][]types.NodeView {
+	if pm == nil {
+		return nil
+	}
+
+	// No prior map to build on, or nothing changed: fall back to a full
+	// build. BuildPeerMap takes the lock itself, so do this before locking.
+	if prev == nil {
+		return pm.BuildPeerMap(nodes)
+	}
+
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+
+	routeInfo := buildRouteInfo(nodes)
+
+	// The per-node-filter relationships depend on other nodes' compiled
+	// filters, so a single node's change can ripple further than the
+	// changed set. Recompute fully for correctness.
+	if pm.needsPerNodeFilter {
+		return pm.buildPeerMapPerNodeLocked(nodes, routeInfo)
+	}
+
+	present := make(map[types.NodeID]struct{}, nodes.Len())
+	for _, n := range nodes.All() {
+		present[n.ID()] = struct{}{}
+	}
+
+	// Only still-present changed nodes need their rows recomputed. A
+	// changed node that is no longer present was deleted and is handled by
+	// the strip step below.
+	changedSet := make(map[types.NodeID]struct{}, len(changed))
+	for _, id := range changed {
+		if _, ok := present[id]; ok {
+			changedSet[id] = struct{}{}
+		}
+	}
+
+	ret := make(map[types.NodeID][]types.NodeView, nodes.Len())
+
+	// Carry over rows for unchanged nodes, stripped of any peer that was
+	// removed or changed (changed peers are re-added with fresh views by
+	// the recompute step, keeping the map internally consistent).
+	for id, peers := range prev {
+		if _, ok := present[id]; !ok {
+			continue // node removed
+		}
+
+		if _, ch := changedSet[id]; ch {
+			continue // row recomputed below
+		}
+
+		kept := make([]types.NodeView, 0, len(peers))
+
+		for _, p := range peers {
+			if _, ok := present[p.ID()]; !ok {
+				continue // peer removed
+			}
+
+			if _, ch := changedSet[p.ID()]; ch {
+				continue // re-added below
+			}
+
+			kept = append(kept, p)
+		}
+
+		if len(kept) > 0 {
+			ret[id] = kept
+		}
+	}
+
+	// Recompute each changed node's full row against all current nodes and
+	// add the symmetric edge. For a changed↔unchanged pair the edge is
+	// added here (once). For a changed↔changed pair each endpoint adds its
+	// own direction (the guard skips adding to the other changed node),
+	// so the pair is still recorded exactly once per endpoint.
+	for _, c := range nodes.All() {
+		if _, ch := changedSet[c.ID()]; !ch {
+			continue
+		}
+
+		rc := routeInfo[c.ID()]
+
+		for _, o := range nodes.All() {
+			if o.ID() == c.ID() {
+				continue
+			}
+
+			if pm.canBePeersGlobal(c, o, rc, routeInfo[o.ID()]) {
+				ret[c.ID()] = append(ret[c.ID()], o)
+
+				if _, ch := changedSet[o.ID()]; !ch {
+					ret[o.ID()] = append(ret[o.ID()], c)
+				}
 			}
 		}
 	}
