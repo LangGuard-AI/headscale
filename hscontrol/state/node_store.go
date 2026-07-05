@@ -105,7 +105,17 @@ var (
 type NodeStore struct {
 	data atomic.Pointer[Snapshot]
 
-	peersFunc  PeersFunc
+	peersFunc PeersFunc
+
+	// incrementalPeersFunc, when set, recomputes peer relationships from
+	// the previous snapshot's peer map and the set of nodes changed in a
+	// batch, instead of the full O(n^2) peersFunc. It is used only for
+	// ordinary node writes (put/update/delete); policy changes force a
+	// full rebuild via the rebuildPeerMaps op. Left nil, the store always
+	// uses peersFunc (the previous behaviour). Set by [State] after
+	// construction; same package, so no constructor change is needed.
+	incrementalPeersFunc IncrementalPeersFunc
+
 	writeQueue chan work
 
 	// stopped is closed once by Stop to signal the writer goroutine to exit
@@ -124,7 +134,7 @@ func NewNodeStore(allNodes types.Nodes, peersFunc PeersFunc, batchSize int, batc
 		nodes[n.ID] = *n
 	}
 
-	snap := snapshotFromNodes(nodes, peersFunc, nil)
+	snap := snapshotFromNodes(nodes, peersFunc, nil, nil, nil, nil)
 
 	store := &NodeStore{
 		peersFunc:    peersFunc,
@@ -168,6 +178,17 @@ type Snapshot struct {
 // This will typically be used to calculate which nodes can see each other
 // based on the current policy.
 type PeersFunc func(nodes []types.NodeView) map[types.NodeID][]types.NodeView
+
+// IncrementalPeersFunc recomputes the peer relationship map given the full
+// current node set, the previous snapshot's peer map, and the IDs changed
+// in this batch. It must return a result set-equivalent to
+// PeersFunc(nodes); it exists only to avoid the full O(n^2) recomputation
+// when a small number of nodes changed and the policy is unchanged.
+type IncrementalPeersFunc func(
+	nodes []types.NodeView,
+	prev map[types.NodeID][]types.NodeView,
+	changed []types.NodeID,
+) map[types.NodeID][]types.NodeView
 
 // work represents a single operation to be performed on the [NodeStore].
 type work struct {
@@ -440,6 +461,11 @@ func (s *NodeStore) applyBatch(batch []work) {
 	// Track rebuildPeerMaps operations
 	var rebuildOps []*work
 
+	// Collect the node IDs touched by this batch so the peer map can be
+	// recomputed incrementally (see incrementalPeersFunc). Deleted IDs are
+	// included too; the incremental builder ignores IDs no longer present.
+	changedIDs := make([]types.NodeID, 0, len(batch))
+
 	// setErrResults collects per-work errors from the setName path so
 	// they can be delivered after the snapshot swap, together with the
 	// NodeView for that work.
@@ -453,6 +479,7 @@ func (s *NodeStore) applyBatch(batch []work) {
 			n.GivenName = resolveGivenName(nodes, n.ID, n.GivenName)
 
 			nodes[w.nodeID] = n
+			changedIDs = append(changedIDs, w.nodeID)
 			if w.nodeResult != nil {
 				nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
 			}
@@ -471,9 +498,11 @@ func (s *NodeStore) applyBatch(batch []work) {
 				}
 
 				nodes[id] = n
+				changedIDs = append(changedIDs, id)
 			}
 		case del:
 			delete(nodes, w.nodeID)
+			changedIDs = append(changedIDs, w.nodeID)
 			// For delete operations, send an invalid NodeView if requested
 			if w.nodeResult != nil {
 				nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
@@ -512,6 +541,7 @@ func (s *NodeStore) applyBatch(batch []work) {
 
 			n.GivenName = w.name
 			nodes[w.nodeID] = n
+			changedIDs = append(changedIDs, w.nodeID)
 			nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
 		case rebuildPeerMaps:
 			// rebuildPeerMaps doesn't modify nodes, it just forces the snapshot rebuild
@@ -521,7 +551,17 @@ func (s *NodeStore) applyBatch(batch []work) {
 	}
 
 	prev := s.data.Load()
-	newSnap := snapshotFromNodes(nodes, s.peersFunc, prev.routes)
+
+	// Use the incremental peer builder for ordinary node writes. A batch
+	// that includes a rebuildPeerMaps op reflects a policy change, so the
+	// peer relationships must be recomputed in full (pass prevSnap == nil).
+	var newSnap Snapshot
+	if s.incrementalPeersFunc != nil && len(rebuildOps) == 0 {
+		newSnap = snapshotFromNodes(nodes, s.peersFunc, prev.routes, prev, changedIDs, s.incrementalPeersFunc)
+	} else {
+		newSnap = snapshotFromNodes(nodes, s.peersFunc, prev.routes, nil, nil, nil)
+	}
+
 	s.data.Store(&newSnap)
 
 	// Update node count gauge
@@ -599,10 +639,18 @@ func resolveGivenName(nodes map[types.NodeID]types.Node, self types.NodeID, base
 // snapshotFromNodes builds the index maps and primary-route table for
 // a new [Snapshot]. prevRoutes carries forward the previous primary
 // assignment so a still-valid choice survives unrelated batches.
+//
+// When incremental is non-nil and prevSnap is non-nil, the peer map is
+// recomputed incrementally from prevSnap.peersByNode and the changed set
+// rather than fully; callers pass prevSnap == nil to force a full rebuild
+// (initial construction and after policy changes).
 func snapshotFromNodes(
 	nodes map[types.NodeID]types.Node,
 	peersFunc PeersFunc,
 	prevRoutes map[netip.Prefix]types.NodeID,
+	prevSnap *Snapshot,
+	changed []types.NodeID,
+	incremental IncrementalPeersFunc,
 ) Snapshot {
 	timer := prometheus.NewTimer(nodeStoreSnapshotBuildDuration)
 	defer timer.ObserveDuration()
@@ -627,6 +675,10 @@ func snapshotFromNodes(
 		peersByNode: func() map[types.NodeID][]types.NodeView {
 			peersTimer := prometheus.NewTimer(nodeStorePeersCalculationDuration)
 			defer peersTimer.ObserveDuration()
+
+			if incremental != nil && prevSnap != nil {
+				return incremental(allNodes, prevSnap.peersByNode, changed)
+			}
 
 			return peersFunc(allNodes)
 		}(),

@@ -275,6 +275,20 @@ func NewState(cfg *types.Config) (*State, error) {
 		batchSize,
 		batchTimeout,
 	)
+
+	// Ordinary node writes recompute the peer map incrementally from the
+	// previous snapshot and the changed set instead of the full O(n^2)
+	// BuildPeerMap. Policy changes still force a full rebuild via the
+	// NodeStore's rebuildPeerMaps op, which is the required correctness
+	// precondition for IncrementalPeerMap.
+	nodeStore.incrementalPeersFunc = func(
+		nodes []types.NodeView,
+		prev map[types.NodeID][]types.NodeView,
+		changed []types.NodeID,
+	) map[types.NodeID][]types.NodeView {
+		return polMan.IncrementalPeerMap(views.SliceOf(nodes), prev, changed)
+	}
+
 	nodeStore.Start()
 
 	s := &State{
@@ -2903,13 +2917,14 @@ func (s *State) UpdateNodeFromMapRequest(id types.NodeID, req tailcfg.MapRequest
 		Msg("Processing MapRequest for node")
 
 	var (
-		routeChange        bool
-		hostinfoChanged    bool
-		needsRouteApproval bool
-		autoApprovedRoutes []netip.Prefix
-		endpointChanged    bool
-		derpChanged        bool
-		persistWorthy      bool
+		routeChange                bool
+		hostinfoChanged            bool
+		hostinfoPeerVisibleChanged bool
+		needsRouteApproval         bool
+		autoApprovedRoutes         []netip.Prefix
+		endpointChanged            bool
+		derpChanged                bool
+		persistWorthy              bool
 	)
 	// Snapshot the primary assignment so we can tell whether the
 	// Hostinfo + auto-approval that follows shifted any prefix.
@@ -2940,6 +2955,13 @@ func (s *State) UpdateNodeFromMapRequest(id types.NodeID, req tailcfg.MapRequest
 
 		// Re-check hostinfoChanged after potential NetInfo preservation
 		hostinfoChanged = !hostinfoEqual(currentNode.View(), req.Hostinfo)
+
+		// Track separately whether any peer-visible Hostinfo field changed.
+		// NetInfo churn (DERP latency probes) flips hostinfoChanged on nearly
+		// every keepalive from an active node; peers never render NetInfo
+		// beyond PreferredDERP (carried by the DERP patch), so this avoids a
+		// tailnet-wide full node re-send for diagnostic-only updates.
+		hostinfoPeerVisibleChanged = !hostinfoPeerVisibleEqual(currentNode.View(), req.Hostinfo)
 
 		// A change carrying only an updated LastSeen is not worth a full-row
 		// database UPDATE plus the O(n) policy rescan persistNodeToDB triggers:
@@ -3085,20 +3107,29 @@ func (s *State) UpdateNodeFromMapRequest(id types.NodeID, req tailcfg.MapRequest
 
 	// A no-op MapRequest (identical re-send / reconnect with matching state)
 	// leaves the node untouched, so skip the full-row UPDATE and the O(n)
-	// policy SetNodes scan that persistNodeToDB performs.
-	policyChange := change.Change{}
-
+	// policy SetNodes scan that persisting performs.
 	if persistWorthy {
-		var err error
-
-		_, policyChange, err = s.persistNodeToDB(updatedNode)
-		if err != nil {
+		// Persist the row, then refresh the policy manager. Persistence and
+		// the peer broadcast are deliberately decoupled here: a genuine
+		// policy change (tags / user / IP visibility) must fan out as a full
+		// recompute — updatePolicyManagerNodes also rebuilds the NodeStore
+		// peer maps in that case — but when the policy is unchanged we fall
+		// through to the peer-visibility-aware change below instead of the
+		// blanket full update persistNodeToDB would synthesise. That keeps
+		// peer-invisible churn (NetInfo / DERP-latency updates) from
+		// re-sending this node to every peer while still writing it to the DB.
+		if _, err := s.persistNodeRowToDB(updatedNode); err != nil {
 			return change.Change{}, fmt.Errorf("saving to database: %w", err)
 		}
-	}
 
-	if !policyChange.IsEmpty() {
-		return policyChange, nil
+		policyChange, err := s.updatePolicyManagerNodes()
+		if err != nil {
+			return change.Change{}, fmt.Errorf("updating policy manager after map request: %w", err)
+		}
+
+		if !policyChange.IsEmpty() {
+			return policyChange, nil
+		}
 	}
 
 	if !nodeRouteChange.IsEmpty() {
@@ -3106,8 +3137,10 @@ func (s *State) UpdateNodeFromMapRequest(id types.NodeID, req tailcfg.MapRequest
 	}
 
 	// Determine the most specific change type based on what actually changed.
-	// This allows us to send lightweight patch updates instead of full map responses.
-	return buildMapRequestChangeResponse(id, updatedNode, hostinfoChanged, endpointChanged, derpChanged)
+	// This allows us to send lightweight patch updates instead of full map
+	// responses. Only peer-visible Hostinfo changes warrant re-sending the
+	// whole node; endpoint/DERP deltas go out as patches.
+	return buildMapRequestChangeResponse(id, updatedNode, hostinfoPeerVisibleChanged, endpointChanged, derpChanged)
 }
 
 // endpointBroadcastWorthy reports whether an endpoint-only delta is worth
@@ -3167,15 +3200,20 @@ func isUsefulEndpointType(t tailcfg.EndpointType) bool {
 	return t != tailcfg.EndpointSTUN && t != tailcfg.EndpointSTUN4LocalPort
 }
 
-// buildMapRequestChangeResponse determines the appropriate response type for a [tailcfg.MapRequest] update.
-// Hostinfo changes require a full update, while endpoint/DERP changes can use lightweight patches.
+// buildMapRequestChangeResponse determines the appropriate response type for a
+// [tailcfg.MapRequest] update. A peer-visible Hostinfo change requires a full
+// node update (a PeerChange patch cannot carry Hostinfo), while endpoint/DERP
+// changes use lightweight patches. When nothing peer-observable changed the
+// response is empty — the update may still have been persisted, but peers do
+// not need it.
 func buildMapRequestChangeResponse(
 	id types.NodeID,
 	node types.NodeView,
-	hostinfoChanged, endpointChanged, derpChanged bool,
+	hostinfoPeerVisibleChanged, endpointChanged, derpChanged bool,
 ) (change.Change, error) {
-	// Hostinfo changes require NodeAdded (full update) as they may affect many fields.
-	if hostinfoChanged {
+	// Peer-visible Hostinfo changes require NodeAdded (full update) as they may
+	// affect many fields that a patch cannot express.
+	if hostinfoPeerVisibleChanged {
 		return change.NodeAdded(id), nil
 	}
 
@@ -3198,7 +3236,9 @@ func buildMapRequestChangeResponse(
 		return change.EndpointOrDERPUpdate(id, patch), nil
 	}
 
-	return change.NodeAdded(id), nil
+	// Nothing peers can observe changed (e.g. NetInfo latency churn that was
+	// still persisted for diagnostics). No peer notification is needed.
+	return change.Change{}, nil
 }
 
 func hostinfoEqual(oldNode types.NodeView, newHI *tailcfg.Hostinfo) bool {
@@ -3213,6 +3253,36 @@ func hostinfoEqual(oldNode types.NodeView, newHI *tailcfg.Hostinfo) bool {
 	old := oldNode.AsStruct().Hostinfo
 
 	return old.Equal(newHI)
+}
+
+// hostinfoPeerVisibleEqual reports whether the peer-visible parts of the
+// node's Hostinfo are unchanged. It ignores NetInfo: its only peer-relevant
+// field (PreferredDERP) is delivered separately via the DERP patch path,
+// while the rest (DERP latency map, UDP/ICMP probe results, link type, …) is
+// self-diagnostic and never rendered by peers. This lets a MapRequest that
+// only churns NetInfo avoid re-sending the whole node to every peer.
+func hostinfoPeerVisibleEqual(oldNode types.NodeView, newHI *tailcfg.Hostinfo) bool {
+	if !oldNode.Valid() && newHI == nil {
+		return true
+	}
+
+	if !oldNode.Valid() || newHI == nil {
+		return false
+	}
+
+	old := oldNode.AsStruct().Hostinfo
+	if old == nil {
+		old = &tailcfg.Hostinfo{}
+	}
+
+	// Compare copies with NetInfo excluded on both sides.
+	oldCopy := old.Clone()
+	oldCopy.NetInfo = nil
+
+	newCopy := newHI.Clone()
+	newCopy.NetInfo = nil
+
+	return oldCopy.Equal(newCopy)
 }
 
 func routesChanged(oldNode types.NodeView, newHI *tailcfg.Hostinfo) bool {
